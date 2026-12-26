@@ -1886,15 +1886,18 @@ static int run_selftest_m5(void) {
     ST_CHECK(g_qlt.wrap);
     st_key(SDLK_ESCAPE, SDL_KMOD_NONE);
     ST_CHECK(!A.ql_on);
-    if (medv_lib()) { // Quick Look audio loop toggle (R key + Loop button in controls bar)
-        FILE *wf = fopen(M5_BASE "/tone.wav", "wb");
-        if (wf) {
-            u8 hdr[44] = {'R','I','F','F', 0x64,0x06,0,0, 'W','A','V','E', 'f','m','t',' ', 16,0,0,0,
-                          1,0, 1,0, 0x40,0x1F,0,0, 0x80,0x3E,0,0, 2,0, 16,0, 'd','a','t','a', 0x40,0x06,0,0};
-            u8 zeros[1600] = {0};
-            fwrite(hdr, 1, sizeof hdr, wf);
-            fwrite(zeros, 1, sizeof zeros, wf);
-            fclose(wf);
+    if (medv_lib()) { // Quick Look audio loop toggle (R key + Loop button in controls bar) + reusable mpv player
+        const char *wavs[2] = {M5_BASE "/tone.wav", M5_BASE "/tone2.wav"};
+        for (int wi = 0; wi < 2; wi++) {
+            FILE *wf = fopen(wavs[wi], "wb");
+            if (wf) {
+                u8 hdr[44] = {'R','I','F','F', 0x64,0x06,0,0, 'W','A','V','E', 'f','m','t',' ', 16,0,0,0,
+                              1,0, 1,0, 0x40,0x1F,0,0, 0x80,0x3E,0,0, 2,0, 16,0, 'd','a','t','a', 0x40,0x06,0,0};
+                u8 zeros[1600] = {0};
+                fwrite(hdr, 1, sizeof hdr, wf);
+                fwrite(zeros, 1, sizeof zeros, wf);
+                fclose(wf);
+            }
         }
         bool old_mute = A.ql_mute;
         A.ql_mute = true;
@@ -1905,17 +1908,27 @@ static int run_selftest_m5(void) {
         st_key(SDLK_SPACE, SDL_KMOD_NONE);
         on_text(" ");
         st_frames(3);
-        ST_CHECK(A.ql_on && medv_active() && g_mv.r_loop.w > 0);
+        ST_CHECK(A.ql_on && medv_active() && g_mv.r_loop.w > 0 && g_mv.pl);
+        MvPlayer *pl0 = g_mv.pl;
+        for (int k = 0; k < 200 && !g_mv.loaded; k++) { st_frames(1); SDL_Delay(5); }
+        ST_CHECK(g_mv.loaded);
         st_key(SDLK_R, SDL_KMOD_NONE);
         ST_CHECK(A.ql_loop);
         st_frames(1);
         st_mouse(SDL_EVENT_MOUSE_BUTTON_DOWN, g_mv.r_loop.x + g_mv.r_loop.w * 0.5f, g_mv.r_loop.y + g_mv.r_loop.h * 0.5f, SDL_BUTTON_LEFT, 1, 0);
         st_mouse(SDL_EVENT_MOUSE_BUTTON_UP, g_mv.r_loop.x + g_mv.r_loop.w * 0.5f, g_mv.r_loop.y + g_mv.r_loop.h * 0.5f, SDL_BUTTON_LEFT, 1, 0);
         ST_CHECK(!A.ql_loop);
+        // Stepping to a second media file reuses the same mpv instance without blocking teardown/init
+        st_select(p, "tone2.wav");
+        st_frames(2);
+        ST_CHECK(A.ql_on && medv_active() && g_mv.pl == pl0);
+        for (int k = 0; k < 200 && !g_mv.loaded; k++) { st_frames(1); SDL_Delay(5); }
+        ST_CHECK(g_mv.loaded && !strcmp(g_mv.path, M5_BASE "/tone2.wav"));
         st_key(SDLK_ESCAPE, SDL_KMOD_NONE);
-        ST_CHECK(!A.ql_on);
+        ST_CHECK(!A.ql_on && g_mv.state == MV_NONE && !g_mv.tex);
         A.ql_mute = old_mute;
         unlink(M5_BASE "/tone.wav");
+        unlink(M5_BASE "/tone2.wav");
         pane_reload(p, NULL, 0, NULL);
         st_wait();
     }

@@ -116,7 +116,10 @@ static bool ql_key(SDL_KeyboardEvent *k) {
     case SDLK_RETURN: case SDLK_KP_ENTER: ql_toggle(); return false;
     default: return true;
     }
-    if (p->order && p->count) move_cursor(p, CLAMP(p->cursor + step, 0, (i64)p->count - 1), false, false);
+    if (p->order && p->count) {
+        A.ql_key_repeat = k->repeat != 0;
+        move_cursor(p, CLAMP(p->cursor + step, 0, (i64)p->count - 1), false, false);
+    }
     return true;
 }
 

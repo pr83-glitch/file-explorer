@@ -713,6 +713,7 @@ static struct {
     int ql_volume;               //   the player's volume, 0-100 (remembered)
     bool ql_mute;
     bool ql_loop;                //   loop video / audio playback (remembered)
+    bool ql_key_repeat;          //   last Quick Look arrow step was a key repeat
     f32 preview_w; // logical px
     f32 side_w;    // sidebar width, logical px (drag its edge)
     Rect r_sdiv;   // the sidebar's draggable edge
@@ -14144,6 +14145,8 @@ static void preview_toggle(void) {
 }
 
 // Quick Look's media player (mediaview.c, included after render.c)
+static bool medv_lib(void);
+static int mv_kind(const char *path, i64 mtime);
 static void medv_close(void);
 static void medv_shutdown(void);
 static bool medv_sync(const char *path);
@@ -14233,6 +14236,7 @@ static void ql_toggle(void) {
     A.ql_last_w = A.ql_last_h = 0;
     A.ql_placed = NULL;
     A.ql_drag = false;
+    A.ql_key_repeat = false;
     A.pv_want[0] = 0;
     A.pv_path[0] = 0;
     A.redraw = true;
@@ -14262,6 +14266,12 @@ static void preview_done_cb(void *arg) {
     A.redraw = true;
 }
 
+static int preview_wait_ms(void) {
+    if (!A.pv_due) return 0;
+    u64 now = now_ns();
+    return A.pv_due > now ? (int)((A.pv_due - now) / 1000000) + 1 : 1;
+}
+
 // Track the active pane's cursor; request a preview once it rests for a moment.
 static void preview_update(void) {
     if ((!A.preview_on && !A.ql_on) || !A.ntabs) return;
@@ -14289,7 +14299,11 @@ static void preview_update(void) {
         snprintf(A.pv_want, sizeof A.pv_want, "%s", path);
         A.pv_mtime = mtime;
         A.pv_line = line;
-        A.pv_due = now + (first ? 0 : 90000000ull); // don't decode every row while holding an arrow key
+        u64 delay = first ? 0 : 90000000ull;
+        if (A.ql_on && mv_kind(path, mtime) != 0)
+            delay = (!first && A.ql_key_repeat) ? 60000000ull : 0; // immediate on tap, short wait while holding arrow
+        A.ql_key_repeat = false;
+        A.pv_due = now + delay;
         A.pv_path[0] = 0;
         A.ql_scroll = 0;
         A.pv_scroll = 0; // (another item: from its top)
@@ -14299,7 +14313,8 @@ static void preview_update(void) {
         A.pv_due = 0;
         snprintf(A.pv_path, sizeof A.pv_path, "%s", A.pv_want);
         int max_px = A.ql_on ? (int)CLAMP((f32)MAX(A.W, A.H), 256.f, 4096.f) : (int)CLAMP(A.r_preview.w * 1.25f, 256.f, 2048.f);
-        preview_request(++A.pv_gen, A.pv_path, max_px, A.pv_line);
+        bool no_spawn = A.ql_on && !A.preview_on && mv_kind(A.pv_path, A.pv_mtime) != 0 && medv_lib();
+        preview_request(++A.pv_gen, A.pv_path, max_px, A.pv_line, no_spawn);
         preview_media_start(A.pv_path);
     }
 }
@@ -15547,16 +15562,19 @@ int main(int argc, char **argv) {
         SDL_Event e;
         bool got;
         int tip_ms = A.win_hidden ? 0 : fit_tip_wait_ms(); // the full text of a cut-off label, due soon
+        int pv_ms = A.win_hidden ? 0 : preview_wait_ms();
         if (hold_ms) got = SDL_WaitEventTimeout(&e, hold_ms); // the listing's progress wakes us
         else if ((A.redraw || animating()) && !A.win_hidden) got = SDL_PollEvent(&e);
-        else if (loading || A.screenshot || ops_busy() || watch_pending() || A.search_due || A.pal_pending || sheet_busy())
-            got = SDL_WaitEventTimeout(&e, MIN((loading || watch_pending() || A.search_due) ? 30 : ops_moving() ? 16 : 100,
-                                               tip_ms > 0 ? tip_ms : INT_MAX));
-        else if (addon_wait_ms() > 0 || git_wait_ms() > 0 || cloud_wait_ms() > 0 || borg_wait_ms() > 0 || tip_ms > 0 || disk_health_wait_ms() > 0 ||
-                 medv_wait_ms() > 0) {
+        else if (loading || A.screenshot || ops_busy() || watch_pending() || A.search_due || A.pal_pending || sheet_busy()) {
+            int t = (loading || watch_pending() || A.search_due) ? 30 : ops_moving() ? 16 : 100;
+            if (tip_ms > 0) t = MIN(t, tip_ms);
+            if (pv_ms > 0) t = MIN(t, pv_ms);
+            got = SDL_WaitEventTimeout(&e, t);
+        } else if (addon_wait_ms() > 0 || git_wait_ms() > 0 || cloud_wait_ms() > 0 || borg_wait_ms() > 0 || tip_ms > 0 || disk_health_wait_ms() > 0 ||
+                   medv_wait_ms() > 0 || pv_ms > 0) {
             // add-on / cloud status, .git polls, unused Borg mounts, a tooltip, Quick Look's playing time
             int t = INT_MAX;
-            int w[] = {addon_wait_ms(), git_wait_ms(), cloud_wait_ms(), borg_wait_ms(), tip_ms, disk_health_wait_ms(), medv_wait_ms()};
+            int w[] = {addon_wait_ms(), git_wait_ms(), cloud_wait_ms(), borg_wait_ms(), tip_ms, disk_health_wait_ms(), medv_wait_ms(), pv_ms};
             for (int k = 0; k < (int)ARRAY_COUNT(w); k++) if (w[k] > 0) t = MIN(t, w[k]);
             got = SDL_WaitEventTimeout(&e, t);
         }

@@ -77,6 +77,7 @@ typedef struct {
     int w, h;         // decoded (possibly downscaled)
     int src_w, src_h; // original dimensions (0 if unknown, e.g. from a thumbnail)
     bool from_thumb;
+    bool no_spawn_thumb; // check cached thumbnails only; skip spawning external thumbnailers
     // text
     char *text;       // UTF-8, up to ~64 KB
     bool binary;
@@ -427,6 +428,7 @@ static bool try_thumbnail(PreviewResult *r, const char *path, i64 mtime, const c
         if (newer_than(g, mtime) && load_image(r, g)) return true;
     }
     // 3. run an installed thumbnailer
+    if (r->no_spawn_thumb) return false;
     const char *mime = mime_for_ext(ext);
     const Thumbnailer *t = mime ? thumbnailer_for(mime) : NULL;
     if (!t) return false;
@@ -556,10 +558,11 @@ static void *preview_thread(void *arg) {
     return NULL;
 }
 
-static void preview_request(u32 gen, const char *path, int max_px, int line) {
+static void preview_request(u32 gen, const char *path, int max_px, int line, bool no_spawn_thumb) {
     PreviewResult *r = xcalloc(1, sizeof *r);
     r->gen = gen;
     r->want_line = line;
+    r->no_spawn_thumb = no_spawn_thumb;
     snprintf(r->path, sizeof r->path, "%s", path);
     r->max_px = max_px;
     pthread_mutex_lock(&g_pv.mtx);
