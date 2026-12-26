@@ -2732,6 +2732,7 @@ static void open_folder(const char *path) {
 // Mount / unmount / eject the drive (or disconnect the network place) of a sidebar row.
 static const char *place_open_path(const Place *p, char *buf, size_t cap); // remote servers
 static void net_server_folder(const char *uri, const char *mount, char *out, size_t cap); // remote servers
+static char g_net_connecting[1024]; // DEV_NET_MOUNT URI currently connecting (avoids duplicate clicks)
 
 // A disc or disk image a loop device can show (.iso, .img): "Mount" in its menu.
 static bool is_disc_image(const char *name) {
@@ -2932,13 +2933,24 @@ static void dev_job_done(void *arg) {
             if (net_server_is_mount(j->target, now[k].path)) open = now[k].path; // already connected (or reconnected)
         if (open) {
             char dir[PATH_MAX];
-            net_server_folder(j->target, open, dir, sizeof dir); // the folder in the address, not the server's root
-            open_folder(dir);
+            if (j->open_sub_set) {
+                if (j->open_sub[0]) snprintf(dir, sizeof dir, "%s/%s", open, j->open_sub);
+                else snprintf(dir, sizeof dir, "%s", open);
+            } else net_server_folder(j->target, open, dir, sizeof dir); // the folder in the address, not the server's root
+            if (now) { nets_apply(now, n); init_places(); }
+            if (j->open_tab || A.dev_open_tab) tab_new_pending_place(dir, A.cur + 1, j->open_tab ? j->open_tab_activate : true);
+            else {
+                PlaceIcon pi = A.dev_place_icon;
+                A.dev_place_icon = (PlaceIcon){0};
+                open_folder_with_icon_source(dir, pi.valid ? &pi : NULL);
+            }
         } else if (!j->fuse_ok) toast("Connected, but GVfs's file bridge (gvfsd-fuse) isn't running, so its files can't be shown");
         else toast("Connected");
         devices_refresh(); // the Network section shows it
     }
+    if (j->kind == DEV_NET_MOUNT && !strcmp(g_net_connecting, j->target)) g_net_connecting[0] = 0;
     A.dev_open_tab = false;
+    A.dev_place_icon = (PlaceIcon){0};
     if (j->kind == DEV_NET_MOUNT || j->kind == DEV_OWN_MOUNT) {
         pthread_mutex_destroy(&j->qmtx);
         pthread_cond_destroy(&j->qcond);
@@ -3211,7 +3223,9 @@ static void net_server_forget(int i) {
     A.settings_dirty = true;
 }
 
-static void dev_start_net(const char *uri, const char *user, const char *domain, const char *password, bool lookup, bool store) {
+static void dev_start_net_ex(const char *uri, const char *user, const char *domain, const char *password, bool lookup, bool store,
+                             const char *open_sub, bool open_sub_set, bool open_tab, bool open_tab_activate) {
+    if (g_net_connecting[0] && !strcmp(g_net_connecting, uri)) return;
     DevJob *j = xcalloc(1, sizeof *j);
     j->lookup_secret = lookup;
     j->store_secret = store;
@@ -3220,11 +3234,138 @@ static void dev_start_net(const char *uri, const char *user, const char *domain,
     snprintf(j->user, sizeof j->user, "%s", user ? user : "");
     snprintf(j->domain, sizeof j->domain, "%s", domain ? domain : "");
     snprintf(j->password, sizeof j->password, "%s", password ? password : "");
+    if (open_sub_set) {
+        j->open_sub_set = true;
+        snprintf(j->open_sub, sizeof j->open_sub, "%s", open_sub ? open_sub : "");
+    }
+    j->open_tab = open_tab;
+    j->open_tab_activate = open_tab_activate;
     pthread_mutex_init(&j->qmtx, NULL);
     pthread_cond_init(&j->qcond, NULL);
     j->open_after = true;
+    snprintf(g_net_connecting, sizeof g_net_connecting, "%s", uri);
     A.dev_busy++;
     pool_submit(dev_job, j);
+}
+
+static void dev_start_net(const char *uri, const char *user, const char *domain, const char *password, bool lookup, bool store) {
+    dev_start_net_ex(uri, user, domain, password, lookup, store, NULL, false, false, true);
+}
+
+static bool net_gvfs_kv(const char *comp, const char *key, char *out, size_t cap) {
+    const char *c = strchr(comp, ':');
+    if (!c) return false;
+    size_t kl = strlen(key);
+    for (const char *p = c + 1; *p;) {
+        const char *comma = strchr(p, ','), *end = comma ? comma : p + strlen(p);
+        const char *eq = memchr(p, '=', (size_t)(end - p));
+        if (eq && (size_t)(eq - p) == kl && !strncasecmp(p, key, kl)) {
+            url_dec(out, cap, eq + 1, (size_t)(end - eq - 1));
+            return out[0] != 0;
+        }
+        p = comma ? comma + 1 : end;
+    }
+    return false;
+}
+
+static bool net_gvfs_split(const char *path, char *mount_root, size_t mcap, char *sub, size_t scap) {
+    char gdir[PATH_MAX];
+    gvfs_dir(gdir, sizeof gdir);
+    size_t gl = strlen(gdir);
+    if (!gl || strncmp(path, gdir, gl) != 0 || path[gl] != '/' || !path[gl + 1]) return false;
+    const char *comp = path + gl + 1;
+    if (!strchr(comp, ':') || phone_kind(comp)) return false;
+    const char *slash = strchr(comp, '/');
+    if (slash) {
+        snprintf(mount_root, mcap, "%.*s", (int)(slash - path), path);
+        const char *s = slash + 1;
+        while (*s == '/') s++;
+        snprintf(sub, scap, "%s", s);
+        for (size_t l = strlen(sub); l && sub[l - 1] == '/'; l--) sub[l - 1] = 0;
+    } else {
+        snprintf(mount_root, mcap, "%s", path);
+        if (scap) sub[0] = 0;
+    }
+    return true;
+}
+
+static int net_server_match_gvfs(const char *mount_root) {
+    const char *comp = path_basename(mount_root);
+    const char *colon = strchr(comp, ':');
+    if (!colon) return -1;
+    char gscheme[32];
+    snprintf(gscheme, sizeof gscheme, "%.*s", (int)MIN(sizeof gscheme - 1, (size_t)(colon - comp)), comp);
+    char mhost[256] = "", muser[128] = "", mport[16] = "", mshare[256] = "", mssl[16] = "";
+    if (!net_gvfs_kv(comp, "host", mhost, sizeof mhost) && !net_gvfs_kv(comp, "server", mhost, sizeof mhost)) return -1;
+    net_gvfs_kv(comp, "user", muser, sizeof muser);
+    net_gvfs_kv(comp, "port", mport, sizeof mport);
+    net_gvfs_kv(comp, "share", mshare, sizeof mshare);
+    net_gvfs_kv(comp, "ssl", mssl, sizeof mssl);
+    int best = -1, best_score = 0;
+    for (int i = 0; i < A.nservers; i++) {
+        NetAddr a;
+        if (!net_parse(A.servers[i].uri, &a)) continue;
+        const char *sc = g_net_protos[a.proto].scheme;
+        bool proto_ok = false;
+        if (!strcmp(gscheme, "sftp")) proto_ok = !strcmp(sc, "sftp");
+        else if (!strcmp(gscheme, "smb-share")) proto_ok = !strcmp(sc, "smb");
+        else if (!strcmp(gscheme, "ftp") || !strcmp(gscheme, "ftps")) proto_ok = !strcmp(sc, "ftp") || !strcmp(sc, "ftps");
+        else if (!strcmp(gscheme, "dav")) proto_ok = !strcmp(sc, "dav") || !strcmp(sc, "davs");
+        else if (!strcmp(gscheme, "nfs")) proto_ok = !strcmp(sc, "nfs");
+        if (!proto_ok || strcasecmp(a.host, mhost) != 0) continue;
+        if (!strcmp(sc, "smb") && mshare[0] && a.path[0]) {
+            char ash[256];
+            snprintf(ash, sizeof ash, "%.*s", (int)MIN(sizeof ash - 1, strcspn(a.path, "/")), a.path);
+            if (strcasecmp(ash, mshare) != 0) continue;
+        }
+        if (muser[0] && a.user[0] && strcmp(muser, a.user) != 0) continue;
+        if (mport[0] && a.port[0] && strcmp(mport, a.port) != 0) continue;
+        int score = 1;
+        if (muser[0] && !strcmp(muser, a.user)) score += 4;
+        if (mport[0] && !strcmp(mport, a.port)) score += 2;
+        if (!strcmp(gscheme, "dav") && mssl[0]) {
+            bool want_ssl = !strcasecmp(mssl, "true");
+            if (want_ssl == (!strcmp(sc, "davs"))) score += 2;
+        }
+        if (score > best_score) { best_score = score; best = i; }
+    }
+    return best;
+}
+
+// A pinned folder inside an unmounted GVfs network mount (e.g. after a reboot): auto-connect using its saved server
+// (and keyring password if stored), then open the exact pinned subfolder. Returns true if a connection was started.
+static bool net_connect_gvfs_path(const Place *place, const char *path, bool new_tab, bool activate) {
+    char mount_root[PATH_MAX], sub[PATH_MAX];
+    if (!net_gvfs_split(path, mount_root, sizeof mount_root, sub, sizeof sub)) return false;
+    for (int k = 0; k < A.nnets; k++)
+        if (!strcmp(A.nets[k].path, mount_root)) return false; // already mounted: navigate directly
+    int si = net_server_match_gvfs(mount_root);
+    if (si >= 0) {
+        NetAddr a;
+        if (!net_parse(A.servers[si].uri, &a)) return false;
+        char muser[128] = "";
+        net_gvfs_kv(path_basename(mount_root), "user", muser, sizeof muser);
+        const char *user = a.user[0] ? a.user : muser;
+        A.dev_place_icon = place ? place_icon_of(place) : (PlaceIcon){0};
+        toast("Connecting to %s\xE2\x80\xA6", A.servers[si].name);
+        dev_start_net_ex(A.servers[si].uri, user, a.domain, "", true, false, sub, true, new_tab, activate);
+        return true;
+    }
+    SshTarget t;
+    if (ssh_target_gvfs(mount_root, &t)) { // unsaved SFTP mount (e.g. SSH key or password prompt)
+        NetAddr a = {0};
+        a.proto = 0; // SFTP
+        snprintf(a.host, sizeof a.host, "%s", t.host);
+        snprintf(a.user, sizeof a.user, "%s", t.user);
+        snprintf(a.port, sizeof a.port, "%s", t.port);
+        char uri[1024];
+        net_uri(&a, uri, sizeof uri);
+        A.dev_place_icon = place ? place_icon_of(place) : (PlaceIcon){0};
+        toast("Connecting to %s\xE2\x80\xA6", t.host);
+        dev_start_net_ex(uri, t.user, "", "", true, false, sub, true, new_tab, activate);
+        return true;
+    }
+    return false;
 }
 
 static void secret_prompt_open(DevJob *j); // ui_tools.c
@@ -4733,6 +4874,7 @@ static Tab *tab_new_pending_place(const char *path, int at, bool activate) {
 }
 
 static void open_place_folder(const Place *place, const char *path) {
+    if (place && place->group >= 0 && net_connect_gvfs_path(place, path, false, true)) return;
     if (A.ap && A.ap->cur && A.ap->cur->term) tab_new_from_place(place, path, A.cur + 1, true);
     else pane_navigate_from_place(active_pane(), place, path, true);
 }
@@ -7025,7 +7167,9 @@ static void do_action(Pane *p, int act) {
         if (A.menu_place >= 0 && A.menu_place < A.nplaces) {
             char op[PATH_MAX];
             Place *place = &A.places[A.menu_place];
-            tab_new_from_place(place, place_open_path(place, op, sizeof op), A.cur + 1, true);
+            const char *path = place_open_path(place, op, sizeof op);
+            if (!(place->group >= 0 && net_connect_gvfs_path(place, path, true, true)))
+                tab_new_from_place(place, path, A.cur + 1, true);
         }
         break;
     case ACT_PREVIEW: preview_toggle(); break;

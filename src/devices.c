@@ -1016,6 +1016,10 @@ typedef struct {
     bool already;         // GVfs said it was already connected
     char phone;           // DEV_NET_MOUNT / DEV_NET_UNMOUNT of a phone or camera: its kind (see PhoneDev)
     char fallback[512];   // DEV_OWN_MOUNT (target: the USB device): GVfs's URI for it, tried if ours can't have it
+    char open_sub[PATH_MAX]; // DEV_NET_MOUNT: relative folder inside the mount to open (when open_sub_set)
+    bool open_sub_set;    // open open_sub instead of net_server_folder(target, ...)
+    bool open_tab;        // DEV_NET_MOUNT: open in a new tab instead of the active pane
+    bool open_tab_activate; // when open_tab, switch to the new tab
     NetMount *nets;       // DEV_NET_MOUNT (not a phone): the network mounts after connecting (malloc'd, nnets of them)
     int nnets;
 } DevJob;

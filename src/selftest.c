@@ -8454,6 +8454,7 @@ static void st_setup_m10(void) {
           "h=$(echo \"$2\" | sed -E 's|^[a-z]+://([^@/]*@)?([^:/]*).*|\\2|')\n"
           "s=$(echo \"$2\" | sed -E 's|^([a-z]+)://.*|\\1|')\n"
           "mkdir -p \"" M10_BASE "/gvfs/$s:host=$h,user=me\"\n"
+          "[ \"$h\" = secure-vault.lan ] && { mkdir -p \"" M10_BASE "/gvfs/$s:host=$h,user=me/projects\"; : > \"" M10_BASE "/gvfs/$s:host=$h,user=me/projects/hello.txt\"; }\n"
           "exit 0\n", f);
     fclose(f);
     chmod(M10_BASE "/tools/lsblk", 0755);
@@ -9682,6 +9683,43 @@ static int run_selftest_m10(void) {
         net_connect_saved(vi);
         for (int k = 0; k < 600 && A.dev_busy; k++) { st_frames(1); SDL_Delay(5); ST_CHECK(g_sheet.kind != SHEET_SECRET); if (g_sheet.kind == SHEET_SECRET) break; }
         ST_CHECK(st_exists(M10_BASE "/gvfs/sftp:host=secure-vault.lan,user=me"));
+        // pinned SFTP subfolder after reboot (unmounted): clicking it auto-connects with saved password and opens the subfolder
+        {
+            const char *pinned = M10_BASE "/gvfs/sftp:host=secure-vault.lan,user=me/projects";
+            pin_toggle(pinned);
+            if (system("rm -rf '" M10_BASE "/gvfs/sftp:host=secure-vault.lan,user=me'")) {}
+            A.nnets = 0;
+            pane_navigate(active_pane(), M10_BASE, false);
+            st_wait();
+            init_places();
+            int pi = -1;
+            for (int k = 0; k < A.nplaces; k++)
+                if (A.places[k].group >= 0 && !strcmp(A.places[k].path, pinned)) pi = k;
+            ST_CHECK(pi >= 0);
+            if (pi >= 0) {
+                open_place_folder(&A.places[pi], pinned);
+                for (int k = 0; k < 600 && A.dev_busy; k++) { st_frames(1); SDL_Delay(5); ST_CHECK(g_sheet.kind != SHEET_SECRET); if (g_sheet.kind == SHEET_SECRET) break; }
+                st_wait();
+                ST_CHECK(st_exists(pinned) && !strcmp(active_pane()->path, pinned));
+                ST_CHECK(st_select(active_pane(), "hello.txt"));
+                // middle-click on an unmounted pinned SFTP folder opens the subfolder in a new tab after connecting
+                int nt0 = A.ntabs;
+                pane_navigate(active_pane(), M10_BASE, false);
+                st_wait();
+                if (system("rm -rf '" M10_BASE "/gvfs/sftp:host=secure-vault.lan,user=me'")) {}
+                A.nnets = 0;
+                init_places();
+                ST_CHECK(net_connect_gvfs_path(&A.places[pi], pinned, true, false));
+                for (int k = 0; k < 600 && A.dev_busy; k++) { st_frames(1); SDL_Delay(5); ST_CHECK(g_sheet.kind != SHEET_SECRET); if (g_sheet.kind == SHEET_SECRET) break; }
+                st_wait();
+                ST_CHECK(A.ntabs == nt0 + 1);
+                bool found_tab = false;
+                for (int k = 0; k < A.ntabs; k++)
+                    if (!strcmp(A.tabs[k]->pane[0].path, pinned)) { found_tab = true; tab_close(k); break; }
+                ST_CHECK(found_tab);
+            }
+            pin_toggle(pinned);
+        }
         // a stale keyring password: asked once ("not accepted"), cancel = no login
         sf = fopen(vs, "w");
         if (sf) { fputs("old", sf); fclose(sf); }

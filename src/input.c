@@ -915,8 +915,11 @@ static void on_mouse_down(SDL_MouseButtonEvent *b) {
             return;
         }
         char op[PATH_MAX];
-        if (b->button == SDL_BUTTON_MIDDLE) tab_new_from_place(pl, place_open_path(pl, op, sizeof op), A.cur + 1, false);
-        else if (b->button == SDL_BUTTON_LEFT) {
+        if (b->button == SDL_BUTTON_MIDDLE) {
+            const char *path = place_open_path(pl, op, sizeof op);
+            if (!(pl->group >= 0 && net_connect_gvfs_path(pl, path, true, false)))
+                tab_new_from_place(pl, path, A.cur + 1, false);
+        } else if (b->button == SDL_BUTTON_LEFT) {
             open_place_folder(pl, place_open_path(pl, op, sizeof op));
             if (pl->group >= 0) { // may become a drag to reorder
                 A.drag = DRAG_PLACE_PENDING;
