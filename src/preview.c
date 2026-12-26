@@ -70,6 +70,7 @@ enum { PV_NONE, PV_IMAGE, PV_TEXT, PV_DIR, PV_INFO };
 typedef struct {
     u32 gen;
     char path[PATH_MAX];
+    i64 mtime;
     int max_px;       // longest side for decoded images
     int kind;
     // image
@@ -96,6 +97,7 @@ static void preview_result_free(PreviewResult *r) {
 }
 
 static void preview_done_cb(void *arg); // app.c
+static void ql_prefetch_done_cb(void *arg); // app.c
 
 static struct {
     pthread_mutex_t mtx;
@@ -123,8 +125,14 @@ static bool ext_in(const char *ext, const char *list) {
     return strstr(list, key) != NULL;
 }
 
-#define STB_EXTS " png jpg jpeg jpe gif bmp tga psd hdr pnm ppm pgm pic "
+#define STB_EXTS " png jpg jpeg jpe jfif gif bmp tga psd hdr pnm ppm pgm pic "
 #define TEXT_EXTS " txt md markdown rst log csv tsv json jsonc yaml yml toml ini cfg conf c h cc cpp hpp cxx rs go py rb js mjs ts tsx jsx java kt swift cs php lua sh bash zsh fish ps1 sql html htm xml css scss less vue svelte zig nim hs ml ex exs erl clj lisp el vim diff patch gitignore env makefile cmake mk gradle properties tex bib srt vtt desktop service "
+
+static bool preview_is_image_ext(const char *path) {
+    char ext[24];
+    path_ext_lower(path, ext, sizeof ext);
+    return ext_in(ext, STB_EXTS) || !strcmp(ext, "svg");
+}
 
 // Box-filter downscale RGBA so the longest side is <= max_px.
 static u8 *downscale(u8 *src, int w, int h, int max_px, int *ow, int *oh) {
@@ -151,10 +159,98 @@ static u8 *downscale(u8 *src, int w, int h, int max_px, int *ow, int *oh) {
     return dst;
 }
 
+// JPEGs decoded (optionally DCT-scaled to 1/2, 1/4 or 1/8) by libjpeg-turbo (loaded at run time: no build
+// dependency; stb_image is used when it's missing).
+static struct {
+    void *(*init)(void);
+    int (*header)(void *, const u8 *, unsigned long, int *, int *, int *, int *);
+    int (*decode)(void *, const u8 *, unsigned long, u8 *, int, int, int, int, int);
+    int (*destroy)(void *);
+} g_tj;
+static pthread_once_t g_tj_once = PTHREAD_ONCE_INIT;
+
+static void tj_load(void) {
+    void *l = getenv("FE_NO_TURBOJPEG") ? NULL : dlopen("libturbojpeg.so.0", RTLD_LAZY | RTLD_LOCAL); // (tests: stb only)
+    if (!l) return;
+    *(void **)&g_tj.init = dlsym(l, "tjInitDecompress");
+    *(void **)&g_tj.header = dlsym(l, "tjDecompressHeader3");
+    *(void **)&g_tj.decode = dlsym(l, "tjDecompress2");
+    *(void **)&g_tj.destroy = dlsym(l, "tjDestroy");
+    if (!g_tj.init || !g_tj.header || !g_tj.decode || !g_tj.destroy) memset(&g_tj, 0, sizeof g_tj);
+}
+
+// RGBA of the JPEG at path, shrunk by the DCT as far as its longest side stays >= target; NULL when it can't (no
+// libjpeg-turbo, not a JPEG it reads, larger than max_pixels). *w, *h: decoded size; *src_w, *src_h (optional):
+// original dimensions. (malloc'd, like stb's.)
+static u8 *jpeg_decode_scaled_ex(const char *path, int target, i64 max_pixels, i64 max_bytes, bool fast,
+                                 int *w, int *h, int *src_w, int *src_h) {
+    pthread_once(&g_tj_once, tj_load);
+    if (!g_tj.init) return NULL;
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return NULL;
+    struct stat st;
+    u8 *buf = NULL, *px = NULL;
+    size_t got = 0;
+    if (fstat(fd, &st) == 0 && st.st_size > 0 && st.st_size < max_bytes) {
+        buf = xmalloc((size_t)st.st_size);
+        while (got < (size_t)st.st_size) {
+            ssize_t r = read(fd, buf + got, (size_t)st.st_size - got);
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0) break;
+            got += (size_t)r;
+        }
+    }
+    close(fd);
+    void *tj = got ? g_tj.init() : NULL;
+    int sw = 0, sh = 0, sub = 0, cs = 0;
+    if (tj && g_tj.header(tj, buf, got, &sw, &sh, &sub, &cs) == 0 && sw > 0 && sh > 0) {
+        if (src_w) *src_w = sw;
+        if (src_h) *src_h = sh;
+        if ((i64)sw * sh <= max_pixels) {
+            int d = 8, l = MAX(sw, sh);
+            while (d > 1 && (l + d - 1) / d < target) d /= 2;
+            int dw = (sw + d - 1) / d, dh = (sh + d - 1) / d; // (TJSCALED: tjDecompress2 picks the factor that fits)
+            px = malloc((size_t)dw * dh * 4);
+            // TJPF_RGBA = 7; thumbnails use TJFLAG_FASTUPSAMPLE | TJFLAG_FASTDCT (256 | 2048)
+            int flags = fast ? (256 | 2048) : 0;
+            if (px && g_tj.decode(tj, buf, got, px, dw, dw * 4, dh, 7, flags) == 0) { *w = dw; *h = dh; }
+            else { free(px); px = NULL; }
+        }
+    }
+    if (tj) g_tj.destroy(tj);
+    free(buf);
+    return px;
+}
+
+static u8 *jpeg_decode_scaled(const char *path, int target, i64 max_pixels, int *w, int *h) {
+    return jpeg_decode_scaled_ex(path, target, max_pixels, 80ll << 20, true, w, h, NULL, NULL);
+}
+
 static bool load_image(PreviewResult *r, const char *file) {
-    int w, h, n;
+    int w = 0, h = 0, n = 0;
     u8 *px = stbi_load(file, &w, &h, &n, 4);
     if (!px) return false;
+    r->rgba = downscale(px, w, h, r->max_px, &r->w, &r->h);
+    r->kind = PV_IMAGE;
+    return true;
+}
+
+static bool load_direct_image(PreviewResult *r, const char *file, const char *ext) {
+    int w = 0, h = 0, n = 0;
+    u8 *px = NULL;
+    if (ext_in(ext, " jpg jpeg jpe jfif ")) {
+        int sw = 0, sh = 0;
+        px = jpeg_decode_scaled_ex(file, r->max_px, 120000000, 200ll << 20, false, &w, &h, &sw, &sh);
+        if (px) { r->src_w = sw; r->src_h = sh; }
+    }
+    if (!px) {
+        if (!stbi_info(file, &w, &h, &n)) return false;
+        r->src_w = w;
+        r->src_h = h;
+        if ((i64)w * h > 120000000) return false;
+        px = stbi_load(file, &w, &h, &n, 4);
+        if (!px) return false;
+    }
     r->rgba = downscale(px, w, h, r->max_px, &r->w, &r->h);
     r->kind = PV_IMAGE;
     return true;
@@ -447,6 +543,7 @@ static void preview_build(PreviewResult *r) {
         snprintf(r->note, sizeof r->note, "%s", strerror(errno));
         return;
     }
+    if (!r->mtime) r->mtime = st.st_mtime;
     if (S_ISDIR(st.st_mode)) {
         r->kind = PV_DIR;
         int fd = open(r->path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
@@ -471,12 +568,7 @@ static void preview_build(PreviewResult *r) {
     char ext[24];
     path_ext_lower(r->path, ext, sizeof ext);
     if (ext_in(ext, STB_EXTS) && st.st_size < (200ll << 20)) {
-        int w = 0, h = 0, n = 0;
-        if (stbi_info(r->path, &w, &h, &n)) {
-            r->src_w = w;
-            r->src_h = h;
-            if ((i64)w * h <= 120000000 && load_image(r, r->path)) return; // skip absurdly large images
-        }
+        if (load_direct_image(r, r->path, ext)) return;
     }
     if (try_thumbnail(r, r->path, st.st_mtime, ext)) {
         r->from_thumb = true;
@@ -542,7 +634,6 @@ static void thumbnailers_init(void) {
 
 static void *preview_thread(void *arg) {
     (void)arg;
-    thread_background_priority();
     pthread_once(&g_tn_once, thumbnailers_init);
     for (;;) {
         pthread_mutex_lock(&g_pv.mtx);
@@ -556,9 +647,10 @@ static void *preview_thread(void *arg) {
     return NULL;
 }
 
-static void preview_request(u32 gen, const char *path, int max_px, int line) {
+static void preview_request(u32 gen, const char *path, i64 mtime, int max_px, int line) {
     PreviewResult *r = xcalloc(1, sizeof *r);
     r->gen = gen;
+    r->mtime = mtime;
     r->want_line = line;
     snprintf(r->path, sizeof r->path, "%s", path);
     r->max_px = max_px;
@@ -574,6 +666,98 @@ static void preview_request(u32 gen, const char *path, int max_px, int line) {
     g_pv.pending = r;
     pthread_cond_signal(&g_pv.cv);
     pthread_mutex_unlock(&g_pv.mtx);
+}
+
+// --- Quick Look image neighbor prefetch (background workers) ----------------
+
+typedef struct QlPfReq {
+    u32 session;
+    char path[PATH_MAX];
+    i64 mtime;
+    int max_px;
+    struct QlPfReq *next;
+} QlPfReq;
+
+static struct {
+    pthread_mutex_t mtx;
+    pthread_cond_t cv;
+    QlPfReq *head, *tail;
+    int n;
+    bool started;
+    atomic_uint session;
+} g_qlpf = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, NULL, NULL, 0, false, 1};
+
+static void *ql_prefetch_thread(void *arg) {
+    (void)arg;
+    thread_background_priority();
+    for (;;) {
+        pthread_mutex_lock(&g_qlpf.mtx);
+        while (!g_qlpf.head) pthread_cond_wait(&g_qlpf.cv, &g_qlpf.mtx);
+        QlPfReq *q = g_qlpf.head;
+        g_qlpf.head = q->next;
+        if (!g_qlpf.head) g_qlpf.tail = NULL;
+        g_qlpf.n--;
+        pthread_mutex_unlock(&g_qlpf.mtx);
+        if (q->session != atomic_load(&g_qlpf.session)) { free(q); continue; }
+        struct stat st;
+        if (stat(q->path, &st) == 0 && S_ISREG(st.st_mode) && st.st_size < (200ll << 20)) {
+            char ext[24];
+            path_ext_lower(q->path, ext, sizeof ext);
+            PreviewResult *r = xcalloc(1, sizeof *r);
+            r->gen = q->session;
+            r->mtime = q->mtime ? q->mtime : st.st_mtime;
+            r->max_px = q->max_px;
+            snprintf(r->path, sizeof r->path, "%s", q->path);
+            bool ok = false;
+            if (ext_in(ext, STB_EXTS)) ok = load_direct_image(r, r->path, ext);
+            else if (!strcmp(ext, "svg")) ok = load_svg_preview(r, r->path);
+            if (ok && r->rgba && q->session == atomic_load(&g_qlpf.session)) {
+                main_post(ql_prefetch_done_cb, r);
+            } else {
+                preview_result_free(r);
+            }
+        }
+        free(q);
+    }
+    return NULL;
+}
+
+static void ql_prefetch_clear_queue(bool bump_session) {
+    pthread_mutex_lock(&g_qlpf.mtx);
+    if (bump_session) atomic_fetch_add(&g_qlpf.session, 1);
+    QlPfReq *q = g_qlpf.head;
+    g_qlpf.head = g_qlpf.tail = NULL;
+    g_qlpf.n = 0;
+    pthread_mutex_unlock(&g_qlpf.mtx);
+    while (q) { QlPfReq *nx = q->next; free(q); q = nx; }
+}
+
+static void ql_prefetch_add(const char *path, i64 mtime, int max_px) {
+    QlPfReq *q = xcalloc(1, sizeof *q);
+    q->session = atomic_load(&g_qlpf.session);
+    q->mtime = mtime;
+    q->max_px = max_px;
+    snprintf(q->path, sizeof q->path, "%s", path);
+    pthread_mutex_lock(&g_qlpf.mtx);
+    if (!g_qlpf.started) {
+        g_qlpf.started = true;
+        for (int i = 0; i < 2; i++) {
+            pthread_t t;
+            pthread_create(&t, NULL, ql_prefetch_thread, NULL);
+            pthread_setname_np(t, "fe-qlpre");
+            pthread_detach(t);
+        }
+    }
+    if (g_qlpf.n < 8) {
+        if (g_qlpf.tail) g_qlpf.tail->next = q;
+        else g_qlpf.head = q;
+        g_qlpf.tail = q;
+        g_qlpf.n++;
+        pthread_cond_signal(&g_qlpf.cv);
+        q = NULL;
+    }
+    pthread_mutex_unlock(&g_qlpf.mtx);
+    free(q);
 }
 
 // --- grid thumbnails: small worker pool, newest requests first --------------
@@ -621,69 +805,12 @@ static u8 *downscale_thumb(u8 *src, int w, int h, int px, int *ow, int *oh) {
 }
 
 static bool load_thumb_png(PreviewResult *r, const char *file, int px) {
-    int w, h, n;
+    int w = 0, h = 0, n = 0;
     u8 *p = stbi_load(file, &w, &h, &n, 4);
     if (!p) return false;
     r->rgba = downscale_thumb(p, w, h, px, &r->w, &r->h);
     r->kind = PV_IMAGE;
     return true;
-}
-
-// JPEGs decoded at 1/2, 1/4 or 1/8 of their size by libjpeg-turbo (TurboJPEG API, loaded at run time: no build
-// dependency; stb_image decodes them whole when it's missing): the DCT skips the detail a thumbnail can't show, several
-// times faster for a camera photo.
-static struct {
-    void *(*init)(void);
-    int (*header)(void *, const u8 *, unsigned long, int *, int *, int *, int *);
-    int (*decode)(void *, const u8 *, unsigned long, u8 *, int, int, int, int, int);
-    int (*destroy)(void *);
-} g_tj;
-static pthread_once_t g_tj_once = PTHREAD_ONCE_INIT;
-
-static void tj_load(void) {
-    void *l = getenv("FE_NO_TURBOJPEG") ? NULL : dlopen("libturbojpeg.so.0", RTLD_NOW | RTLD_LOCAL); // (tests: stb only)
-    if (!l) return;
-    *(void **)&g_tj.init = dlsym(l, "tjInitDecompress");
-    *(void **)&g_tj.header = dlsym(l, "tjDecompressHeader3");
-    *(void **)&g_tj.decode = dlsym(l, "tjDecompress2");
-    *(void **)&g_tj.destroy = dlsym(l, "tjDestroy");
-    if (!g_tj.init || !g_tj.header || !g_tj.decode || !g_tj.destroy) memset(&g_tj, 0, sizeof g_tj);
-}
-
-// RGBA of the JPEG at path, shrunk by the DCT as far as its longest side stays >= target; NULL when it can't (no
-// libjpeg-turbo, not a JPEG it reads, larger than max_pixels). *w, *h: what's returned. (malloc'd, like stb's.)
-static u8 *jpeg_decode_scaled(const char *path, int target, i64 max_pixels, int *w, int *h) {
-    pthread_once(&g_tj_once, tj_load);
-    if (!g_tj.init) return NULL;
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return NULL;
-    struct stat st;
-    u8 *buf = NULL, *px = NULL;
-    size_t got = 0;
-    if (fstat(fd, &st) == 0 && st.st_size > 0 && st.st_size < (80ll << 20)) {
-        buf = xmalloc((size_t)st.st_size);
-        while (got < (size_t)st.st_size) {
-            ssize_t r = read(fd, buf + got, (size_t)st.st_size - got);
-            if (r < 0 && errno == EINTR) continue;
-            if (r <= 0) break;
-            got += (size_t)r;
-        }
-    }
-    close(fd);
-    void *tj = got ? g_tj.init() : NULL;
-    int sw, sh, sub, cs;
-    if (tj && g_tj.header(tj, buf, got, &sw, &sh, &sub, &cs) == 0 && sw > 0 && sh > 0 && (i64)sw * sh <= max_pixels) {
-        int d = 8, l = MAX(sw, sh);
-        while (d > 1 && (l + d - 1) / d < target) d /= 2;
-        int dw = (sw + d - 1) / d, dh = (sh + d - 1) / d; // (TJSCALED: tjDecompress2 picks the factor that fits)
-        px = malloc((size_t)dw * dh * 4);
-        // TJPF_RGBA = 7, TJFLAG_FASTUPSAMPLE | TJFLAG_FASTDCT (a thumbnail doesn't need the exact ones)
-        if (px && g_tj.decode(tj, buf, got, px, dw, dw * 4, dh, 7, 256 | 2048) == 0) { *w = dw; *h = dh; }
-        else { free(px); px = NULL; }
-    }
-    if (tj) g_tj.destroy(tj);
-    free(buf);
-    return px;
 }
 
 // A picture's grid thumbnail. Pictures the app decodes itself (stb_image): first the shared cache, at a size no

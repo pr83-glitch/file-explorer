@@ -1943,6 +1943,23 @@ static bool thumb_get(const char *path, i64 mtime, int px, SDL_Texture **tex, in
     return false;
 }
 
+// Look up any already-ready grid thumbnail for path (preferring the largest) without starting a new request.
+static bool thumb_peek(const char *path, i64 mtime, SDL_Texture **tex, int *w, int *h) {
+    if (!g_thumbs || !path || !path[0]) return false;
+    u32 hsh = str_hash(path);
+    Thumb *best = NULL;
+    for (int i = g_thumb_head[hsh % THUMB_BUCKETS]; i >= 0; i = g_thumbs[i].next) {
+        Thumb *t = &g_thumbs[i];
+        if (t->state == 2 && t->tex && t->hash == hsh && (!mtime || t->mtime == mtime) && !strcmp(t->path, path))
+            if (!best || t->w > best->w) best = t;
+    }
+    if (!best) return false;
+    *tex = best->tex;
+    *w = best->w;
+    *h = best->h;
+    return true;
+}
+
 static void thumb_done_cb(void *arg) {
     ThumbReq *r = arg;
     u32 hsh = str_hash(r->path);
@@ -5262,6 +5279,14 @@ static void draw_quicklook(void) {
     if (media || pdf || md || arc || is_dir || !e) fontv_sync("");
     bool special = media || pdf || md || arc || font;
     bool pic = !special && pv && pv->kind == PV_IMAGE && A.pv_tex, text = !special && pv && pv->kind == PV_TEXT && pv->text && A.mono_path;
+    // Keep the previous image up during a brief grace window while stepping between images (no icon/"Loading..." flash).
+    bool hold_pic = !special && !pic && !text && !is_dir && A.pv && A.pv->kind == PV_IMAGE && A.pv_tex &&
+                    A.ql_hold_until && now_ns() < A.ql_hold_until && preview_is_image_ext(A.pv_want);
+    // If opening a large image for the first time and Grid View already has a thumbnail, show it while full-res decodes.
+    SDL_Texture *peek_tex = NULL;
+    int peek_w = 0, peek_h = 0;
+    bool peek_pic = !special && !pic && !hold_pic && !text && !is_dir && !pv && preview_is_image_ext(A.pv_want) &&
+                    thumb_peek(A.pv_want, A.pv_mtime, &peek_tex, &peek_w, &peek_h);
     imgv_sync(pic ? pv->path : "");
     if (!text) g_qlt.pv = NULL;
     A.r_ql_track = A.r_ql_thumb = A.r_ql_wrap = (Rect){0};
@@ -5281,11 +5306,21 @@ static void draw_quicklook(void) {
     } else if (media) { // sized to the picture (its thumbnail's until mpv knows), with the controls under it
         int vw = 0, vh = 0;
         f32 bar = medv_bar_h();
-        if (!medv_dims(&vw, &vh) && !medv_audio_only() && pv && pv->kind == PV_IMAGE && pv->w > 0) vw = pv->w, vh = pv->h;
+        if (!medv_dims(&vw, &vh) && !medv_audio_only()) {
+            if (pv && pv->kind == PV_IMAGE && pv->w > 0) vw = pv->w, vh = pv->h;
+            else {
+                SDL_Texture *pt = NULL;
+                int pw = 0, ph = 0;
+                if (thumb_peek(A.pv_want, A.pv_mtime, &pt, &pw, &ph)) vw = pw, vh = ph;
+            }
+        }
         if (vw > 0 && vh > 0) {
             sc = MIN(MIN((maxw - pad * 2) / (f32)vw, (maxh - hh - pad * 2 - bar) / (f32)vh), 1.f);
             cw = CLAMP(roundf((f32)vw * sc) + pad * 2, MIN(maxw, roundf(S(560))), maxw);
             ch = CLAMP(roundf((f32)vh * sc) + hh + pad * 2 + bar, minh, maxh);
+        } else if (A.ql_last_w > 0) {
+            cw = CLAMP(A.ql_last_w, MIN(maxw, roundf(S(560))), maxw);
+            ch = CLAMP(A.ql_last_h, minh, maxh);
         } else cw = MIN(maxw, roundf(S(560))), ch = minh;
     } else if (loading && A.ql_last_w > 0) {
         cw = CLAMP(A.ql_last_w, minw, maxw);
@@ -5366,6 +5401,16 @@ static void draw_quicklook(void) {
         arcv_draw(b, ix, iy, is, name);
     } else if (font) fontv_draw(b);
     else if (pic) imgv_draw(r, hh, pad, pv);
+    else if (hold_pic) imgv_draw(r, hh, pad, A.pv);
+    else if (peek_pic) {
+        f32 bar = imgv_bar_h();
+        f32 fw = MAX(1.f, r.w - pad * 2.f), fh = MAX(1.f, (r.h - hh - bar) - pad * 2.f);
+        f32 psc = MIN(fw / (f32)MAX(1, peek_w), fh / (f32)MAX(1, peek_h));
+        f32 iw = roundf((f32)peek_w * psc), ih = roundf((f32)peek_h * psc);
+        SDL_FRect dst = {roundf(r.x + (r.w - iw) * 0.5f), roundf(r.y + hh + (r.h - hh - bar - ih) * 0.5f), iw, ih};
+        draw_flush();
+        SDL_RenderTexture(A.ren, peek_tex, NULL, &dst);
+    }
     else if (text) {
         Font *fm = &A.font_mono;
         f32 lh = roundf(fm->line_h * 1.2f), gw = text_width(fm, "00000", 5), sbw = roundf(S(10));

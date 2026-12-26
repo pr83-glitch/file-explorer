@@ -1919,6 +1919,40 @@ static int run_selftest_m5(void) {
         pane_reload(p, NULL, 0, NULL);
         st_wait();
     }
+    { // Quick Look image stepping: wakeup timer, immediate load, neighbor prefetch, LRU cache hit & cleanup
+        u8 *px = xcalloc(128u * 128u * 4u, 1);
+        const char *sp[3] = {M5_BASE "/sprite1.png", M5_BASE "/sprite2.png", M5_BASE "/sprite3.png"};
+        for (int si = 0; si < 3; si++) {
+            for (int k = 0; k < 128 * 128; k++) { px[k * 4] = (u8)(60 + si * 70); px[k * 4 + 1] = 140; px[k * 4 + 2] = 200; px[k * 4 + 3] = 255; }
+            ST_CHECK(png_write(sp[si], px, 128, 128, NULL, true, 0644));
+        }
+        free(px);
+        pane_reload(p, NULL, 0, NULL);
+        st_wait();
+        // preview_wait_ms() wakes the main loop while pv_due is pending
+        A.pv_due = now_ns() + 50000000ull;
+        ST_CHECK(preview_wait_ms() > 0 && preview_wait_ms() <= 60);
+        A.pv_due = 0;
+        st_select(p, "sprite1.png");
+        st_key(SDLK_SPACE, SDL_KMOD_NONE);
+        on_text(" ");
+        ST_CHECK(A.ql_on && st_wait_cond(c_pv_ready, 3000) && A.pv->kind == PV_IMAGE && A.pv->src_w == 128 && A.pv->src_h == 128 && A.pv_tex);
+        // Wait for neighbor prefetch to cache sprite2.png, then step onto it and verify single-frame cache hit
+        for (int k = 0; k < 200 && ql_cache_find(sp[1], 0, 128) < 0; k++) { st_frames(1); SDL_Delay(5); }
+        ST_CHECK(ql_cache_find(sp[1], 0, 128) >= 0);
+        st_key(SDLK_DOWN, SDL_KMOD_NONE);
+        st_frames(1);
+        ST_CHECK(A.pv && !strcmp(A.pv->path, sp[1]) && A.pv_tex && !A.pv_due);
+        // Step back up: sprite1.png was demoted into LRU cache, so return is also a single-frame cache hit
+        st_key(SDLK_UP, SDL_KMOD_NONE);
+        st_frames(1);
+        ST_CHECK(A.pv && !strcmp(A.pv->path, sp[0]) && A.pv_tex && !A.pv_due);
+        st_key(SDLK_ESCAPE, SDL_KMOD_NONE);
+        ST_CHECK(!A.ql_on && g_ql_cache_bytes == 0);
+        for (int si = 0; si < 3; si++) unlink(sp[si]);
+        pane_reload(p, NULL, 0, NULL);
+        st_wait();
+    }
     st_key(SDLK_I, SDL_KMOD_CTRL);
     ST_CHECK(!A.preview_on && !A.pv_media);
 
