@@ -2924,13 +2924,13 @@ static void dev_job_done(void *arg) {
         const NetMount *now = j->nets; // (read by the job, see dev_job)
         int n = j->nets ? j->nnets : 0;
         const char *open = NULL;
-        for (int k = 0; k < n && !open; k++) {
-            bool old = false;
-            for (int m = 0; m < A.nnets; m++) old |= !strcmp(A.nets[m].path, now[k].path);
-            if (!old) open = now[k].path;
-        }
-        for (int k = 0; k < n && !open; k++)
-            if (net_server_is_mount(j->target, now[k].path)) open = now[k].path; // already connected (or reconnected)
+        for (int pass = 0; pass < 3 && !open; pass++)
+            for (int k = 0; k < n && !open; k++) {
+                bool old = false;
+                for (int m = 0; m < A.nnets; m++) old |= !strcmp(A.nets[m].path, now[k].path);
+                bool match = net_server_is_mount(j->target, now[k].path);
+                if ((pass == 0 && !old && match) || (pass == 1 && match) || (pass == 2 && !old)) open = now[k].path;
+            }
         if (open) {
             char dir[PATH_MAX];
             if (j->open_sub_set) {
